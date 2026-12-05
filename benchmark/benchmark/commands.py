@@ -8,12 +8,16 @@ class CommandMaker:
     @staticmethod
     def cleanup():
         return (
-            f'rm -r .db-* ; rm .*.json ; mkdir -p {PathMaker.results_path()}'
+            f'rm -r .db-* ; rm .*.json'
         )
 
     @staticmethod
-    def clean_logs():
-        return f'rm -r {PathMaker.logs_path()} ; mkdir -p {PathMaker.logs_path()}'
+    def make_logs_and_result_dir(ts):
+        return f'mkdir -p {PathMaker.logs_path(ts)} ; mkdir -p {PathMaker.results_path(ts)}'
+    
+    # @staticmethod
+    # def clean_logs():
+    #     return f'rm -r {PathMaker.logs_path()} ; mkdir -p {PathMaker.logs_path()}'
 
     @staticmethod
     def compile():
@@ -36,15 +40,16 @@ class CommandMaker:
                 f'--store {store} --parameters {parameters}')
 
     @staticmethod
-    def run_client(address, size, rate, timeout, nodes=[]):
+    def run_client(address, size, rate, sync_time, nodes=[]):
         assert isinstance(address, str)
         assert isinstance(size, int) and size > 0
         assert isinstance(rate, int) and rate >= 0
         assert isinstance(nodes, list)
         assert all(isinstance(x, str) for x in nodes)
         nodes = f'--nodes {" ".join(nodes)}' if nodes else ''
+        # The sMVBA client waits --timeout ms once all nodes are reachable.
         return (f'./client {address} --size {size} '
-                f'--rate {rate} --timeout {timeout} {nodes}')
+                f'--rate {rate} --timeout {sync_time} {nodes}')
 
     @staticmethod
     def kill():

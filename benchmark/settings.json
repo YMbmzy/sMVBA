@@ -1,7 +1,11 @@
 {
     "key": {
-        "name": "docker-dcz",
-        "path": "/root/.ssh/id_rsa"
+        "name": "ymbmzy",
+        "path": "~/.ssh/Aliyun/id_ed25519",
+        "accesskey": "~/.aliyun/access.json"
+    },
+    "ssh": {
+        "user": "root"
     },
     "ports": {
         "consensus": 8000,
@@ -9,17 +13,18 @@
         "front": 6000
     },
     "repo": {
-        "name": "Flexible-HBBFT",
-        "url": "https://github.com/ac-dcz/Flexible-HBBFT",
+        "name": "sMVBA",
+        "url": "https://github.com/YMbmzy/sMVBA.git",
         "branch": "main"
     },
     "instances": {
-        "type": "m5d.xlarge",
+        "name": "JcarusTestbed",
+        "type": "ecs.g9i.xlarge",
         "regions": [
             "us-east-1",
-            "eu-north-1",
-            "ap-northeast-1",
-            "ap-southeast-2",
+            "ap-southeast-1",
+            "us-west-1",
+            "eu-central-1"
         ]
     }
 }

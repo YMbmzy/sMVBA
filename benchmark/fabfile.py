@@ -1,11 +1,13 @@
 from fabric import task
+from invoke.exceptions import Exit
 
 from benchmark.local import LocalBench
 from benchmark.logs import ParseError, LogParser
-from benchmark.utils import Print
+from benchmark.utils import BenchError, Print
 from benchmark.plot import Ploter, PlotError
-from aws.instance import InstanceManager
-from aws.remote import Bench, BenchError
+from alibaba.instance import InstanceManager
+from alibaba.remote import Bench
+from alibaba.collector import Collector
 
 
 @task
@@ -13,31 +15,32 @@ def local(ctx):
     ''' Run benchmarks on localhost '''
     bench_params = {
         'nodes': 4,
-        'rate': 10_000,
-        'tx_size': 512,
+        'rate': 10000,
+        'tx_size': 16,
         'faults': 0,
         'duration': 30,
     }
     node_params = {
         'consensus': {
-            'sync_timeout': 2_000,
-            'timeout_delay': 2_000,
+            'sync_timeout': 500, # node sync time, as Jcarus' node_sync_delay
+            'timeout_delay': 1000,
             'sync_retry_delay': 10_000,
-            'max_payload_size': 500,
+            'max_payload_size': 32, # payload digests in block: at most one
             'min_block_delay': 0,
-            'network_delay': 20_000, # message delay on the leaders' proposals during DDoS
+            'network_delay': 10000, # message delay on the leaders' proposals during DDoS, valid when ddos is True
             'ddos': False, # True for DDoS attack on the leader, False otherwise
-            'random_ddos': False,
-            'random_chance': 10,
-            'exp': 1 # multiplicative factor for exponential fallback
+            'random_ddos': False, # 100% delay
+            'random_chance': 0, # 0-100, 0 for no random delay
+            'fault': 0, # number of Byzantine nodes inside the protocol
+            'exp': 1, # multiplicative factor for exponential fallback
         },
         'mempool': {
             'queue_capacity': 10_000,
             'sync_retry_delay': 100_000,
-            'max_payload_size': 15_000,
+            'max_payload_size': 16_000, # payload size: 1_000 txs of 16 B
             'min_block_delay': 0
         },
-        'protocol': 0, # 0 for flexible HBBFT, 1 for other
+        'protocol': 0, # 0 for sMVBA
     }
     try:
         ret = LocalBench(bench_params, node_params).run(debug=False).result()
@@ -47,8 +50,8 @@ def local(ctx):
 
 
 @task
-def create(ctx, nodes=2):
-    ''' Create a testbed'''
+def create(ctx, nodes=1): # 每个地域创建 nodes 台机器，每台机器运行一个节点
+    ''' Create `nodes` Alibaba Cloud instances per region '''
     try:
         InstanceManager.make().create_instances(nodes)
     except BenchError as e:
@@ -93,7 +96,7 @@ def info(ctx):
 
 @task
 def install(ctx):
-    ''' Install HotStuff on all machines '''
+    ''' Prepare all machines (cloud-init, tmux, shared port range) to run uploaded binaries '''
     try:
         Bench(ctx).install()
     except BenchError as e:
@@ -102,35 +105,36 @@ def install(ctx):
 
 @task
 def remote(ctx):
-    ''' Run benchmarks on AWS '''
+    ''' Run benchmarks on Alibaba Cloud '''
     bench_params = {
-        'nodes': [50],
-        'rate': [35_000, 40_000],
-        'tx_size': 512,
+        'nodes': [4],
+        'rate': [4000],
+        'tx_size': 16,
         'faults': 0, 
-        'duration': 300,
-        'runs': 2,
+        'duration': 100,
+        'runs': 1,
     }
     node_params = {
         'consensus': {
-            'sync_timeout': 2000,
+            'sync_timeout': 10_000, # node sync time, as Jcarus' node_sync_delay
             'timeout_delay': 10_000,
             'sync_retry_delay': 100_000,
-            'max_payload_size': 1_000,
-            'min_block_delay': 100,
+            'max_payload_size': 32, # payload digests in block: at most one
+            'min_block_delay': 0, # minimum delay between blocks
             'network_delay': 20_000, # message delay on the leaders' proposals during DDoS
             'ddos': False, # True for DDoS attack on the leader, False otherwise
             'random_ddos': False,
             'random_chance': 0,
-            'exp': 5 # multiplicative factor for exponential fallback
+            'fault': 0, # number of Byzantine nodes inside the protocol
+            'exp': 5, # multiplicative factor for exponential fallback
         },
         'mempool': {
             'queue_capacity': 100_000,
             'sync_retry_delay': 100_000,
-            'max_payload_size': 500_000,
-            'min_block_delay': 100
+            'max_payload_size': 16_000, # payload size: 1_000 txs of 16 B
+            'min_block_delay': 0 # minimum delay between payloads
         },
-        'protocol': 0, # 0 for 2-chain HotStuff, 1 for Ditto, 2 for 2-chain VABA
+        'protocol': 0, # 0 for sMVBA
     }
     try:
         Bench(ctx).run(bench_params, node_params, debug=False)
@@ -155,7 +159,7 @@ def plot(ctx):
 
 @task
 def kill(ctx):
-    ''' Stop any HotStuff execution on all machines '''
+    ''' Stop any sMVBA execution on all machines '''
     try:
         Bench(ctx).kill()
     except BenchError as e:
@@ -165,7 +169,58 @@ def kill(ctx):
 @task
 def logs(ctx):
     ''' Print a summary of the logs '''
-    # try:
-    print(LogParser.process('./logs').result())
-    # except ParseError as e:
-    #     Print.error(BenchError('Failed to parse logs', e))
+    try:
+        print(LogParser.process('./logs').result())
+    except ParseError as e:
+        Print.error(BenchError('Failed to parse logs', e))
+
+
+def _collector_command(ctx, operation, **kwargs):
+    try:
+        return getattr(Collector(ctx), operation)(**kwargs)
+    except Exception as error:
+        failure = error if isinstance(error, BenchError) else BenchError('Collector command failed', error)
+        Print.error(failure)
+        raise Exit(code=1) from error
+
+
+@task
+def collector_create(ctx):
+    ''' Create or reuse the independent collector (starts it if stopped) '''
+    _collector_command(ctx, 'create')
+
+
+@task
+def collector_setup(ctx):
+    ''' Install sMVBA/Python and copy configured SSH/Alibaba credentials '''
+    _collector_command(ctx, 'setup')
+
+
+@task
+def collector_ssh(ctx):
+    ''' Open an interactive SSH shell in the collector benchmark directory '''
+    _collector_command(ctx, 'ssh')
+
+
+@task
+def collector_download(ctx, directory=''):
+    ''' Download all collector results into a new unique directory '''
+    _collector_command(ctx, 'download', directory=directory, snapshot=True)
+
+
+@task
+def collector_sync(ctx, directory=''):
+    ''' Pull changed results; remote overwrites local, without deleting local files '''
+    _collector_command(ctx, 'download', directory=directory, snapshot=False)
+
+
+@task
+def collector_info(ctx):
+    ''' Display collector identity, status, SSH command and result directories '''
+    _collector_command(ctx, 'info')
+
+
+@task
+def collector_destroy(ctx):
+    ''' Destroy only the collector after typing its identity to confirm '''
+    _collector_command(ctx, 'destroy')

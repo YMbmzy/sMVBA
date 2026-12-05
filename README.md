@@ -52,3 +52,28 @@ This command may take a long time the first time you run it (compiling rust code
  End-to-end latency: 188 ms
 -----------------------------------------
 ```
+
+## Alibaba Cloud Benchmarks
+
+The cloud benchmark scripts are adapted from the Jcarus repository: see its
+README for credentials, `fab create`, the collector (`fab collector-*`) and the
+`fab install` / `fab remote` workflow. `benchmark/alibaba/` is identical in the
+sMVBA, Tusk and GradedDAG repositories except `remote.py`; it differs from
+Jcarus only where sharing its testbed requires it:
+
+- `benchmark/settings.json` uses the same `instances.name` (`JcarusTestbed`),
+  key and regions as Jcarus, so sMVBA is measured on the same machines. Do not
+  run `fab create` again if the testbed already exists.
+- `repo.name` (`sMVBA`) is both the checkout directory on the collector and the
+  working directory on the nodes (`~/sMVBA`), so it does not overwrite the files
+  of the other protocols. Run protocols one at a time.
+- Protocol ports (`ports` in settings.json) must stay within 5000-9999. A
+  testbed created by Jcarus only opens Jcarus' ports: run `fab install` from
+  this directory once to add the 5000-9999 rule to its security groups.
+- `fab collector-setup` deploys this repository at `~/sMVBA` on the shared
+  collector, next to `~/Jcarus`, and installs the Go toolchain used by GradedDAG.
+- Node and client parameters in `fabfile.py` follow the Jcarus configuration;
+  `sync_timeout` plays the role of Jcarus' `node_sync_delay`, and the client
+  waits that long (`--timeout`) once all nodes are reachable.
+- Results use the same log parser and metrics as Jcarus and land in
+  `benchmark/results/<timestamp>/`.

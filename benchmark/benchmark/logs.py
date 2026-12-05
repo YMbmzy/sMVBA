@@ -13,13 +13,12 @@ class ParseError(Exception):
 
 
 class LogParser:
-    def __init__(self, clients, nodes, faults, protocol, ddos):
+    def __init__(self, clients, nodes, faults, ddos):
         inputs = [clients, nodes]
         assert all(isinstance(x, list) for x in inputs)
         assert all(isinstance(x, str) for y in inputs for x in y)
         assert all(x for x in inputs)
 
-        self.protocol = protocol
         self.ddos = ddos
         self.faults = faults
         self.committee_size = len(nodes) + faults
@@ -40,26 +39,13 @@ class LogParser:
                 results = p.map(self._parse_nodes, nodes)
         except (ValueError, IndexError) as e:
             raise ParseError(f'Failed to parse node logs: {e}')
-        proposals, commits, sizes, self.received_samples, timeouts, self.configs,h_proposals,h_commits,rbc_times,aba_times \
+        proposals, commits, sizes, self.received_samples, timeouts, self.configs \
             = zip(*results)
         self.proposals = self._merge_results([x.items() for x in proposals])
         self.commits = self._merge_results([x.items() for x in commits])
-        self.h_proposals = self._merge_results([x.items() for x in h_proposals])
-        self.h_commits = self._merge_results([x.items() for x in h_commits])
-        sizes = self._merge_results([x.items() for x in sizes])
-        self.rbc_times = self._merge_results([x.items() for x in rbc_times])
-        self.aba_times = self._merge_results([x.items() for x in aba_times])
-        # # 不算重复的payload
-        # self.sizes = {
-        #     k: v for x in sizes for k, v in x.items() if k in self.commits
-        # }
-
-        #算上重复的payload
         self.sizes = {
-            k[:44]: sizes[k[:44]] for k,_ in self.h_commits.items() if k[:44] in sizes
+            k: v for x in sizes for k, v in x.items() if k in self.commits
         }
-
-
         self.timeouts = max(timeouts)
 
         # Check whether clients missed their target rate.
@@ -83,8 +69,8 @@ class LogParser:
         return merged
 
     def _parse_clients(self, log):
-        # if search(r'Error', log) is not None:
-        #     raise ParseError('Client(s) panicked')
+        if search(r'Error', log) is not None:
+            raise ParseError('Client(s) panicked')
 
         size = int(search(r'Transactions size: (\d+)', log).group(1))
         rate = int(search(r'Transactions rate: (\d+)', log).group(1))
@@ -103,19 +89,14 @@ class LogParser:
         if search(r'panic', log) is not None:
             raise ParseError('Client(s) panicked')
 
-        tmp_p = findall(r'\[(.*Z) .* Created B(\d+)\(([^ ]+)\) epoch (\d+)', log)
-        tmp = [(d, self._to_posix(t)) for t, _, d, _ in tmp_p]
+        # sMVBA logs one 'Created B<height>(<payload digest>) epoch <epoch>' per payload.
+        tmp = findall(r'\[(.*Z) .* Created B\d+\(([^ ]+=)\) epoch \d+', log)
+        tmp = [(d, self._to_posix(t)) for t, d in tmp]
         proposals = self._merge_results([tmp])
-        
-        tmp = [(d+h+"="+e, self._to_posix(t)) for t, h, d, e in tmp_p]
-        h_proposals = self._merge_results([tmp])
 
-        tmp_c = findall(r'\[(.*Z) .* Committed B(\d+)\(([^ ]+)\) epoch (\d+)', log)
-        tmp = [(d, self._to_posix(t)) for t, _, d, _ in tmp_c]
+        tmp = findall(r'\[(.*Z) .* Committed B\d+\(([^ ]+=)\) epoch \d+', log)
+        tmp = [(d, self._to_posix(t)) for t, d in tmp]
         commits = self._merge_results([tmp])
-
-        tmp = [(d+h+"="+e, self._to_posix(t)) for t, h, d, e in tmp_c]
-        h_commits = self._merge_results([tmp])
 
         tmp = findall(r'Payload ([^ ]+) contains (\d+) B', log)
         sizes = {d: int(s) for d, s in tmp}
@@ -125,24 +106,6 @@ class LogParser:
 
         tmp = findall(r'.* WARN .* Timeout', log)
         timeouts = len(tmp)
-
-        #RBC/ABA
-        tmp_start = findall(r'\[(.*Z) .* start epoch (\d+) height (\d+)',log)
-        tmp_start = {e+"="+h:self._to_posix(t) for t,e,h in tmp_start}
-
-        tmp_rbc_end = findall(r'\[(.*Z) .* end rbc epoch (\d+) height (\d+)',log)
-        tmp_rbc_end = {e+"="+h:self._to_posix(t) for t,e,h in tmp_rbc_end}
-
-        tmp_end = findall(r'\[(.*Z) .* end epoch (\d+) height (\d+)',log)
-        tmp_end = {e+"="+h:self._to_posix(t) for t,e,h in tmp_end}
-        
-        rbc_times = {}
-        aba_times = {}
-
-        for k,v in tmp_start.items():
-            if k in tmp_rbc_end and k in tmp_end:
-                rbc_times[k] = tmp_rbc_end[k]-v
-                aba_times[k] = tmp_end[k]-tmp_rbc_end[k]
 
         configs = {
             'consensus': {
@@ -165,11 +128,6 @@ class LogParser:
                 'queue_capacity': int(
                     search(r'Mempool queue capacity set to (\d+)', log).group(1)
                 ),
-                # 'sync_retry_delay': int(
-                #     search(
-                #         r'Mempool synchronizer retry delay .* (\d+)', log
-                #     ).group(1)
-                # ),
                 'max_payload_size': int(
                     search(r'Mempool max payload size .* (\d+)', log).group(1)
                 ),
@@ -179,7 +137,7 @@ class LogParser:
             }
         }
 
-        return proposals, commits, sizes, samples, timeouts, configs,h_proposals,h_commits,rbc_times,aba_times
+        return proposals, commits, sizes, samples, timeouts, configs
 
     def _to_posix(self, string):
         x = datetime.fromisoformat(string.replace('Z', '+00:00'))
@@ -188,7 +146,7 @@ class LogParser:
     def _consensus_throughput(self):
         if not self.commits:
             return 0, 0, 0
-        start, end = min(self.h_proposals.values()), max(self.h_commits.values())
+        start, end = min(self.proposals.values()), max(self.commits.values())
         duration = end - start
         bytes = sum(self.sizes.values())
         bps = bytes / duration
@@ -196,16 +154,13 @@ class LogParser:
         return tps, bps, duration
 
     def _consensus_latency(self):
-        with open("temp.txt","w") as f:
-            for d, c in self.h_commits.items():
-                f.write(f'{self.h_proposals[d]}---{c}---{c - self.h_proposals[d]}\n')
-        latency = [c - self.h_proposals[d] for d, c in self.h_commits.items()]
+        latency = [c - self.proposals[d] for d, c in self.commits.items()]
         return mean(latency) if latency else 0
 
     def _end_to_end_throughput(self):
         if not self.commits:
             return 0, 0, 0
-        start, end = min(self.start), max(self.h_commits.values())
+        start, end = min(self.start), max(self.commits.values())
         duration = end - start
         bytes = sum(self.sizes.values())
         bps = bytes / duration
@@ -223,18 +178,27 @@ class LogParser:
                     latency += [end-start]   
         return mean(latency) if latency else 0
 
+    def _committed_samples(self):
+        # Diagnostic only: samples missing here are excluded from the latency.
+        sent = sum(len(x) for x in self.sent_samples)
+        committed = sum(
+            1 for received in self.received_samples
+            for batch_id in received.values() if batch_id in self.commits
+        )
+        return committed, sent
+
     def result(self):
         consensus_latency = self._consensus_latency() * 1000
         consensus_tps, consensus_bps, _ = self._consensus_throughput()
         end_to_end_tps, end_to_end_bps, duration = self._end_to_end_throughput()
         end_to_end_latency = self._end_to_end_latency() * 1000
+        committed_samples, sent_samples = self._committed_samples()
 
         consensus_timeout_delay = self.configs[0]['consensus']['timeout_delay']
         consensus_sync_retry_delay = self.configs[0]['consensus']['sync_retry_delay']
         consensus_max_payload_size = self.configs[0]['consensus']['max_payload_size']
         consensus_min_block_delay = self.configs[0]['consensus']['min_block_delay']
         mempool_queue_capacity = self.configs[0]['mempool']['queue_capacity']
-        # mempool_sync_retry_delay = self.configs[0]['mempool']['sync_retry_delay']
         mempool_max_payload_size = self.configs[0]['mempool']['max_payload_size']
         mempool_min_block_delay = self.configs[0]['mempool']['min_block_delay']
 
@@ -244,7 +208,6 @@ class LogParser:
             ' SUMMARY:\n'
             '-----------------------------------------\n'
             ' + CONFIG:\n'
-            f' Protocol: {self.protocol} \n'
             f' DDOS attack: {self.ddos} \n'
             f' Committee size: {self.committee_size} nodes\n'
             f' Input rate: {sum(self.rate):,} tx/s\n'
@@ -257,7 +220,6 @@ class LogParser:
             f' Consensus max payloads size: {consensus_max_payload_size:,} B\n'
             f' Consensus min block delay: {consensus_min_block_delay:,} ms\n'
             f' Mempool queue capacity: {mempool_queue_capacity:,} B\n'
-            # f' Mempool sync retry delay: {mempool_sync_retry_delay:,} ms\n'
             f' Mempool max payloads size: {mempool_max_payload_size:,} B\n'
             f' Mempool min block delay: {mempool_min_block_delay:,} ms\n'
             '\n'
@@ -269,58 +231,17 @@ class LogParser:
             f' End-to-end TPS: {round(end_to_end_tps):,} tx/s\n'
             f' End-to-end BPS: {round(end_to_end_bps):,} B/s\n'
             f' End-to-end latency: {round(end_to_end_latency):,} ms\n'
+            f' End-to-end committed samples: {committed_samples:,}/{sent_samples:,}\n'
             '-----------------------------------------\n'
         )
-    
 
-    def transactionsWithTime(self):
-        times,t_times = [],[0]
-        time2num = {}
-        for k,t in self.commits.items():
-            if k in self.sizes:
-                if t not in time2num:
-                    time2num[t] = 0
-                    times.append(t)
-                time2num[t] += self.sizes[k]/self.size[0]
-        times.sort()
-        start,key,temp = times[0]-self._consensus_latency(),0.0 ,{0:0.0}
-        for t in times:
-            d = t-start
-            if d<=0.005:
-                d=0
-            key+=d
-            start+=d
-            if len(t_times)==0 or t_times[-1]!=key:
-                t_times.append(key)    
-            temp[key] = temp.get(key-d,0) + time2num[t]
-
-        content = ""
-        for i,t in enumerate(t_times):
-            line = ""
-            if i!=0:
-                line += f'{t},{temp[t_times[i-1]]}\n'
-            line += f'{t},{temp[t]}\n'
-            content+=line
-        content += "\n"
-        return content
-
-    def print(self, res_filename,rbc_filename,aba_filename,time_filename):
-        with open(res_filename, 'a') as f:
+    def print(self, filename):
+        assert isinstance(filename, str)
+        with open(filename, 'a') as f:
             f.write(self.result())
-        
-        with open(rbc_filename,'w') as f:
-            for k,v in self.rbc_times.items():
-                f.write(f'{k}--{v}\n')
-
-        with open(aba_filename,'w') as f:
-            for k,v in self.aba_times.items():
-                f.write(f'{k}--{v}\n')
-
-        with open(time_filename,'w') as f:
-            f.write(self.transactionsWithTime())
 
     @classmethod
-    def process(cls, directory, faults=0, protocol=0, ddos=False):
+    def process(cls, directory, faults=0, ddos=False):
         assert isinstance(directory, str)
 
         clients = []
@@ -332,4 +253,4 @@ class LogParser:
             with open(filename, 'r') as f:
                 nodes += [f.read()]
 
-        return cls(clients, nodes, faults=faults, protocol=protocol, ddos=ddos)
+        return cls(clients, nodes, faults=faults, ddos=ddos)
