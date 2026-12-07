@@ -40,6 +40,8 @@ pub struct Core {
     network_channel: Sender<NetMessage>,
     opt_queue: DigestQueue,
     pes_queue: DigestQueue,
+    /// Payloads of other nodes' dropped blocks that we propose again (see `cleanup`).
+    rescue_queue: DigestQueue,
 }
 
 impl Core {
@@ -57,6 +59,7 @@ impl Core {
     ) -> Self {
         let opt_queue = DigestQueue::default();
         let pes_queue = DigestQueue::default();
+        let rescue_queue = DigestQueue::default();
         Self {
             name,
             committee,
@@ -68,6 +71,7 @@ impl Core {
             network_channel,
             opt_queue,
             pes_queue,
+            rescue_queue,
             payload_maker,
         }
     }
@@ -191,34 +195,50 @@ impl Core {
     }
 
     async fn get_payload(&mut self, max: usize) -> MempoolResult<Vec<Digest>> {
-        if self.opt_queue.is_empty() && self.pes_queue.is_empty() {
+        // In order: the payloads of dropped blocks assigned to us, our full payloads, then the
+        // transactions we have so far sealed right away (at most `max_payload_size`) rather than
+        // waiting for a full payload. Other nodes' payloads come last, when we have no
+        // transaction at all: each node proposes its own, so the blocks committed in an epoch do
+        // not repeat payloads, and dropped payloads are proposed again by their assigned node.
+        let n = max / Digest::default().size();
+        let mut digests = self.rescue_queue.take(n);
+        digests.extend(self.opt_queue.take(n - digests.len()));
+        if digests.len() < n {
             if let Some(payload) = self.payload_maker.make().await {
                 let digest = payload.digest();
                 self.process_own_payload(&digest, payload).await?;
-                Ok(vec![digest])
-            } else {
-                Ok(Vec::new())
+                digests.push(digest);
             }
-        } else {
-            // Own payloads first, then other nodes' payloads; oldest first in each. Nodes thus
-            // propose different payloads, and the blocks committed in an epoch do not repeat them.
-            let digest_len = Digest::default().size();
-            let mut digests = self.opt_queue.take(max / digest_len);
-            let remaining = max / digest_len - digests.len();
-            digests.extend(self.pes_queue.take(remaining));
-            Ok(digests)
         }
+        digests.extend(self.pes_queue.take(n - digests.len()));
+        Ok(digests)
     }
 
     async fn verify_payload(&mut self, block: Box<Block>) -> MempoolResult<bool> {
         self.synchronizer.verify_payload(*block).await
     }
 
-    async fn cleanup(&mut self, digests: Vec<Digest>, epoch: SeqNumber, height: SeqNumber) {
+    async fn cleanup(
+        &mut self,
+        digests: Vec<Digest>,
+        rescue: Vec<Digest>,
+        epoch: SeqNumber,
+        height: SeqNumber,
+    ) {
         self.synchronizer.cleanup(epoch, height).await;
         for x in &digests {
             self.opt_queue.remove(x);
             self.pes_queue.remove(x);
+            self.rescue_queue.remove(x);
+        }
+
+        // Propose again the payloads of dropped blocks assigned to us, if we have them (others
+        // ask the author of a block for its missing payloads).
+        for x in rescue {
+            if let Ok(Some(_)) = self.store.read(x.to_vec()).await {
+                self.pes_queue.remove(&x);
+                self.rescue_queue.insert(x);
+            }
         }
     }
 
@@ -256,7 +276,7 @@ impl Core {
                             };
                             let _ = sender.send(status);
                         },
-                        ConsensusMempoolMessage::Cleanup(digests,epoch,height) => self.cleanup(digests,epoch,height).await,//
+                        ConsensusMempoolMessage::Cleanup(digests,rescue,epoch,height) => self.cleanup(digests,rescue,epoch,height).await,//
                     }
                     Ok(())
                 },

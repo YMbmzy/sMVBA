@@ -16,7 +16,9 @@ pub enum PayloadStatus {
 pub enum ConsensusMempoolMessage {
     Get(usize, oneshot::Sender<Vec<Digest>>),
     Verify(Box<Block>, oneshot::Sender<PayloadStatus>),
-    Cleanup(Vec<Digest>, SeqNumber, SeqNumber),
+    /// The payloads committed in an epoch, and the payloads of the epoch's dropped blocks that
+    /// this node proposes again (see `Core::handle_epoch_end`).
+    Cleanup(Vec<Digest>, Vec<Digest>, SeqNumber, SeqNumber),
 }
 
 pub struct MempoolDriver {
@@ -58,8 +60,14 @@ impl MempoolDriver {
         }
     }
 
-    pub async fn cleanup(&mut self, digest: Vec<Digest>, epoch: SeqNumber, height: SeqNumber) {
-        let message = ConsensusMempoolMessage::Cleanup(digest, epoch, height);
+    pub async fn cleanup(
+        &mut self,
+        digest: Vec<Digest>,
+        rescue: Vec<Digest>,
+        epoch: SeqNumber,
+        height: SeqNumber,
+    ) {
+        let message = ConsensusMempoolMessage::Cleanup(digest, rescue, epoch, height);
         self.mempool_channel
             .send(message)
             .await

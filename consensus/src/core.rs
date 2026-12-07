@@ -149,7 +149,7 @@ impl Core {
         self.store.write(key, value).await;
     }
 
-    async fn commit(&mut self, blocks: Vec<Block>) -> ConsensusResult<()> {
+    async fn commit(&mut self, blocks: Vec<Block>, rescue: Vec<Digest>) -> ConsensusResult<()> {
         if blocks.len() > 0 {
             let epoch = blocks[0].epoch;
             let mut digest: Vec<Digest> = Vec::new();
@@ -170,15 +170,21 @@ impl Core {
                 digest.append(&mut block.payload.clone());
                 debug!("Committed {}", block);
             }
-            self.cleanup(digest, epoch).await?;
+            let rescue = rescue.into_iter().filter(|x| !digest.contains(x)).collect();
+            self.cleanup(digest, rescue, epoch).await?;
         }
         Ok(())
     }
 
-    async fn cleanup(&mut self, digest: Vec<Digest>, epoch: SeqNumber) -> ConsensusResult<()> {
+    async fn cleanup(
+        &mut self,
+        digest: Vec<Digest>,
+        rescue: Vec<Digest>,
+        epoch: SeqNumber,
+    ) -> ConsensusResult<()> {
         self.aggregator.cleanup(epoch);
         self.mempool_driver
-            .cleanup(digest, epoch, (self.committee.size() - 1) as SeqNumber)
+            .cleanup(digest, rescue, epoch, (self.committee.size() - 1) as SeqNumber)
             .await;
         self.rbc_proofs.retain(|(e, ..), _| *e > epoch);
         self.rbc_ready.retain(|(e, ..)| *e > epoch);
@@ -934,7 +940,8 @@ impl Core {
         let vals = self
             .smvba_proposal
             .entry((epoch, height))
-            .or_insert(Vec::new());
+            .or_insert(Vec::new())
+            .clone();
 
         //end epoch
         #[cfg(feature = "benchmark")]
@@ -955,9 +962,42 @@ impl Core {
             }
         }
 
-        self.commit(data).await?;
+        let rescue = self.rescued_payloads(epoch, vals).await?;
+        self.commit(data, rescue).await?;
         self.advance_epoch(epoch + 1).await?;
         Ok(())
+    }
+
+    /// The payloads of the blocks of `epoch` that are not committed (e.g. the far node's block
+    /// missed the epoch's agreement) and that this node proposes again in the next epoch. Each
+    /// dropped block is assigned to exactly one node whose block is committed, rotating with the
+    /// epoch so that no node always gives its slot up; every node computes the same assignment.
+    /// A dropped block we did not receive is skipped: its payload is then proposed by a node that
+    /// has no transaction of its own (see the mempool).
+    async fn rescued_payloads(
+        &mut self,
+        epoch: SeqNumber,
+        vals: Vec<bool>,
+    ) -> ConsensusResult<Vec<Digest>> {
+        let committed = |height: usize| height < vals.len() && vals[height];
+        let winners: Vec<usize> = (0..self.committee.size()).filter(|h| committed(*h)).collect();
+        let mut rescue = Vec::new();
+        if winners.is_empty() {
+            return Ok(rescue);
+        }
+        for height in (0..self.committee.size()).filter(|h| !committed(*h)) {
+            let rescuer = winners[(height + epoch as usize) % winners.len()];
+            if rescuer as SeqNumber != self.height {
+                continue;
+            }
+            let key = Self::rank(epoch, height as SeqNumber, &self.committee);
+            if let Some(bytes) = self.store.read(key.to_le_bytes().into()).await? {
+                let block: Block = bincode::deserialize(&bytes)?;
+                debug!("Rescuing the payload of {}", block);
+                rescue.extend(block.payload);
+            }
+        }
+        Ok(rescue)
     }
 
     async fn advance_epoch(&mut self, epoch: SeqNumber) -> ConsensusResult<()> {

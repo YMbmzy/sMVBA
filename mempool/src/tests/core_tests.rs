@@ -1,5 +1,6 @@
 use super::*;
 use crate::common::{committee, keys, payload};
+use crypto::Signature;
 use crate::messages::Transaction;
 use crypto::SignatureService;
 use std::fs;
@@ -24,7 +25,7 @@ async fn core(
 
     let (name, secret) = keys().pop().unwrap();
     let parameters = Parameters {
-        queue_capacity: 1,
+        queue_capacity: 10,
         sync_retry_delay: 10_000,
         max_payload_size: 1,
         min_block_delay: 0,
@@ -115,4 +116,83 @@ async fn get_payload() {
     tx_consensus.send(message).await.unwrap();
     let result = receiver.await.unwrap();
     assert_eq!(result, vec![payload().digest()]);
+}
+
+// A payload of another node.
+fn others_payload() -> Payload {
+    let (author, secret) = keys().remove(0);
+    let payload = Payload {
+        transactions: vec![vec![2u8]],
+        author,
+        signature: Signature::default(),
+    };
+    let signature = Signature::new(&payload.digest(), &secret);
+    Payload {
+        signature,
+        ..payload
+    }
+}
+
+async fn get(tx_consensus: &Sender<ConsensusMempoolMessage>) -> Vec<Digest> {
+    let (sender, receiver) = oneshot::channel();
+    let message = ConsensusMempoolMessage::Get(32, sender);
+    tx_consensus.send(message).await.unwrap();
+    receiver.await.unwrap()
+}
+
+#[tokio::test]
+async fn get_partial_payload_before_others() {
+    // Run the core.
+    let path = ".db_test_get_partial_payload_before_others";
+    let (_rx_network, tx_core, tx_consensus, tx_client) = core(path).await;
+
+    // Queue a payload of another node, and send a transaction that does not fill a payload.
+    tx_core.send(MempoolMessage::Payload(others_payload())).await.unwrap();
+    tx_client.send(vec![1u8]).await.unwrap();
+    sleep(Duration::from_millis(50)).await;
+
+    // Our transaction is sealed right away (`payload()` holds it), before the other payload.
+    assert_eq!(get(&tx_consensus).await, vec![payload().digest()]);
+
+    // With no transaction of ours left, the other node's payload is proposed.
+    assert_eq!(get(&tx_consensus).await, vec![others_payload().digest()]);
+    assert!(get(&tx_consensus).await.is_empty());
+}
+
+#[tokio::test]
+async fn get_rescued_payload_first() {
+    // Run the core.
+    let path = ".db_test_get_rescued_payload_first";
+    let (_rx_network, tx_core, tx_consensus, tx_client) = core(path).await;
+
+    // Queue a payload of another node and assign it to us, as the payload of a dropped block.
+    let others = others_payload().digest();
+    tx_core.send(MempoolMessage::Payload(others_payload())).await.unwrap();
+    sleep(Duration::from_millis(50)).await;
+    let message = ConsensusMempoolMessage::Cleanup(vec![], vec![others.clone()], 0, 0);
+    tx_consensus.send(message).await.unwrap();
+    tx_client.send(vec![1u8]).await.unwrap();
+    sleep(Duration::from_millis(50)).await;
+
+    // The rescued payload goes before our own transaction, and only once.
+    assert_eq!(get(&tx_consensus).await, vec![others]);
+    assert_eq!(get(&tx_consensus).await, vec![payload().digest()]);
+    assert!(get(&tx_consensus).await.is_empty());
+}
+
+#[tokio::test]
+async fn rescue_skips_committed_and_unknown_payloads() {
+    // Run the core.
+    let path = ".db_test_rescue_skips_committed_and_unknown_payloads";
+    let (_rx_network, tx_core, tx_consensus, _tx_client) = core(path).await;
+
+    // A payload we never received cannot be rescued; a committed one leaves every queue.
+    let others = others_payload().digest();
+    tx_core.send(MempoolMessage::Payload(others_payload())).await.unwrap();
+    sleep(Duration::from_millis(50)).await;
+    let message = ConsensusMempoolMessage::Cleanup(vec![], vec![payload().digest()], 0, 0);
+    tx_consensus.send(message).await.unwrap();
+    let message = ConsensusMempoolMessage::Cleanup(vec![others], vec![], 1, 0);
+    tx_consensus.send(message).await.unwrap();
+    assert!(get(&tx_consensus).await.is_empty());
 }
