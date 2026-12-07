@@ -2,6 +2,7 @@ use crate::config::{Committee, Parameters};
 use crate::error::{MempoolError, MempoolResult};
 use crate::messages::Payload;
 use crate::payload::PayloadMaker;
+use crate::queue::DigestQueue;
 use crate::synchronizer::Synchronizer;
 use consensus::{Block, ConsensusMempoolMessage, PayloadStatus, SeqNumber};
 use crypto::Hash as _;
@@ -11,7 +12,6 @@ use log::info;
 use log::{error, warn};
 use network::NetMessage;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 #[cfg(feature = "benchmark")]
 use std::convert::TryInto as _;
 use store::Store;
@@ -38,7 +38,7 @@ pub struct Core {
     core_channel: Receiver<MempoolMessage>,
     consensus_channel: Receiver<ConsensusMempoolMessage>,
     network_channel: Sender<NetMessage>,
-    queue: HashSet<Digest>,
+    queue: DigestQueue,
 }
 
 impl Core {
@@ -54,7 +54,7 @@ impl Core {
         consensus_channel: Receiver<ConsensusMempoolMessage>,
         network_channel: Sender<NetMessage>,
     ) -> Self {
-        let queue = HashSet::with_capacity(parameters.queue_capacity);
+        let queue = DigestQueue::default();
         Self {
             name,
             committee,
@@ -196,12 +196,9 @@ impl Core {
                 Ok(Vec::new())
             }
         } else {
+            // Oldest payloads first.
             let digest_len = Digest::default().size();
-            let digests = self.queue.iter().take(max / digest_len).cloned().collect();
-            for x in &digests {
-                self.queue.remove(x); //去重
-            }
-            Ok(digests)
+            Ok(self.queue.take(max / digest_len))
         }
     }
 
