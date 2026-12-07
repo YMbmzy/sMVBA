@@ -38,7 +38,8 @@ pub struct Core {
     core_channel: Receiver<MempoolMessage>,
     consensus_channel: Receiver<ConsensusMempoolMessage>,
     network_channel: Sender<NetMessage>,
-    queue: DigestQueue,
+    opt_queue: DigestQueue,
+    pes_queue: DigestQueue,
 }
 
 impl Core {
@@ -54,7 +55,8 @@ impl Core {
         consensus_channel: Receiver<ConsensusMempoolMessage>,
         network_channel: Sender<NetMessage>,
     ) -> Self {
-        let queue = DigestQueue::default();
+        let opt_queue = DigestQueue::default();
+        let pes_queue = DigestQueue::default();
         Self {
             name,
             committee,
@@ -64,7 +66,8 @@ impl Core {
             core_channel,
             consensus_channel,
             network_channel,
-            queue,
+            opt_queue,
+            pes_queue,
             payload_maker,
         }
     }
@@ -96,7 +99,8 @@ impl Core {
     ) -> MempoolResult<()> {
         // Drop the transaction if our mempool is full.
         ensure!(
-            self.queue.len() < self.parameters.queue_capacity,
+            self.opt_queue.len() < self.parameters.queue_capacity
+                && self.pes_queue.len() < self.parameters.queue_capacity,
             MempoolError::MempoolFull
         );
 
@@ -131,7 +135,7 @@ impl Core {
     async fn handle_own_payload(&mut self, payload: Payload) -> MempoolResult<()> {
         // Drop the transaction if our mempool is full.
         ensure!(
-            self.queue.len() < self.parameters.queue_capacity,
+            self.opt_queue.len() < self.parameters.queue_capacity,
             MempoolError::MempoolFull
         );
 
@@ -139,7 +143,7 @@ impl Core {
         // we will add to the queue.
         let digest = payload.digest();
         self.process_own_payload(&digest, payload).await?; //payload存入queue中
-        self.queue.insert(digest);
+        self.opt_queue.insert(digest);
         Ok(())
     }
 
@@ -167,7 +171,7 @@ impl Core {
         self.store_payload(digest.to_vec(), &payload).await;
 
         // Add the payload to the queue.
-        self.queue.insert(digest);
+        self.pes_queue.insert(digest);
         Ok(())
     }
 
@@ -187,7 +191,7 @@ impl Core {
     }
 
     async fn get_payload(&mut self, max: usize) -> MempoolResult<Vec<Digest>> {
-        if self.queue.is_empty() {
+        if self.opt_queue.is_empty() && self.pes_queue.is_empty() {
             if let Some(payload) = self.payload_maker.make().await {
                 let digest = payload.digest();
                 self.process_own_payload(&digest, payload).await?;
@@ -196,9 +200,13 @@ impl Core {
                 Ok(Vec::new())
             }
         } else {
-            // Oldest payloads first.
+            // Own payloads first, then other nodes' payloads; oldest first in each. Nodes thus
+            // propose different payloads, and the blocks committed in an epoch do not repeat them.
             let digest_len = Digest::default().size();
-            Ok(self.queue.take(max / digest_len))
+            let mut digests = self.opt_queue.take(max / digest_len);
+            let remaining = max / digest_len - digests.len();
+            digests.extend(self.pes_queue.take(remaining));
+            Ok(digests)
         }
     }
 
@@ -209,7 +217,8 @@ impl Core {
     async fn cleanup(&mut self, digests: Vec<Digest>, epoch: SeqNumber, height: SeqNumber) {
         self.synchronizer.cleanup(epoch, height).await;
         for x in &digests {
-            self.queue.remove(x);
+            self.opt_queue.remove(x);
+            self.pes_queue.remove(x);
         }
     }
 
