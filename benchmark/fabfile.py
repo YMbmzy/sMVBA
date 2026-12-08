@@ -17,7 +17,7 @@ def local(ctx):
         'nodes': 4,
         'rate': 10000,
         'tx_size': 16,
-        'faults': 0,
+        'faults': 0, # the last `faults` nodes are consensus-crashed (mempool and client still run)
         'duration': 30,
     }
     node_params = {
@@ -33,6 +33,7 @@ def local(ctx):
             'random_chance': 0, # 0-100, 0 for no random delay
             'fault': 0, # number of Byzantine nodes inside the protocol
             'exp': 1, # multiplicative factor for exponential fallback
+            'block_delay_max': 0, # unstable network: each block recipient waits U[0, max] ms, 0 = off
         },
         'mempool': {
             'queue_capacity': 10_000,
@@ -110,7 +111,7 @@ def remote(ctx):
         'nodes': [10],
         'rate': [1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 10_000],
         'tx_size': 16,
-        'faults': 0, 
+        'faults': 0, # the last `faults` nodes are consensus-crashed (mempool and client still run)
         'duration': 100,
         'runs': 1,
     }
@@ -127,6 +128,7 @@ def remote(ctx):
             'random_chance': 0,
             'fault': 0, # number of Byzantine nodes inside the protocol
             'exp': 5, # multiplicative factor for exponential fallback
+            'block_delay_max': 0, # unstable network: each block recipient waits U[0, max] ms, 0 = off
         },
         'mempool': {
             'queue_capacity': 100_000,

@@ -32,6 +32,14 @@ pub struct Parameters {
     pub random_chance: u64,
     pub fault: u64,
     pub exp: u64,
+    // Crash experiment: the last `crashed_nodes` nodes (by id) send no consensus message at all;
+    // their mempool is untouched. 0 disables it.
+    #[serde(default)]
+    pub crashed_nodes: u64,
+    // Unstable network: every recipient of a block gets it after its own uniform
+    // [0, block_delay_max] ms delay. 0 disables it.
+    #[serde(default)]
+    pub block_delay_max: u64,
 }
 
 impl Default for Parameters {
@@ -48,6 +56,8 @@ impl Default for Parameters {
             random_chance: 0,
             fault: 0,
             exp: 1,
+            crashed_nodes: 0,
+            block_delay_max: 0,
         }
     }
 }

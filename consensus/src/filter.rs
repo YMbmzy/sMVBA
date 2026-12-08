@@ -18,12 +18,23 @@ impl Filter {
         mut core: Receiver<FilterInput>,
         network: Sender<NetMessage>,
         parameters: Parameters,
+        crashed: bool,
     ) {
         tokio::spawn(async move {
             let mut pending = FuturesUnordered::new();
             loop {
                 tokio::select! {
-                    Some(input) = core.recv() => pending.push(Self::delay(input, parameters.clone())),
+                    Some(input) = core.recv() => {
+                        if crashed {
+                            // A crashed node sends no consensus message at all.
+                        } else if parameters.block_delay_max > 0 {
+                            for input in Self::per_recipient(input) {
+                                pending.push(Self::delay(input, parameters.clone()));
+                            }
+                        } else {
+                            pending.push(Self::delay(input, parameters.clone()));
+                        }
+                    },
                     Some(input) = pending.next() => Self::transmit(input, &network).await,
                     else => break
                 }
@@ -40,12 +51,27 @@ impl Filter {
         }
     }
 
+    // Splits a block broadcast into one message per recipient, so that each recipient
+    // gets its own delay.
+    fn per_recipient(input: FilterInput) -> Vec<FilterInput> {
+        match input {
+            (ConsensusMessage::RBCValMsg(block), addresses) => addresses
+                .into_iter()
+                .map(|address| (ConsensusMessage::RBCValMsg(block.clone()), vec![address]))
+                .collect(),
+            input => vec![input],
+        }
+    }
+
     async fn delay(input: FilterInput, parameters: Parameters) -> FilterInput {
         let (message, _) = &input;
         if let ConsensusMessage::RBCValMsg(_) = message {
             // NOTE: Increase the delay here (you can use any value from the 'parameters').
             // Only add network delay for non-fallback block proposals
-            if parameters.ddos {
+            if parameters.block_delay_max > 0 {
+                let delay = rand::thread_rng().gen_range(0..=parameters.block_delay_max);
+                sleep(Duration::from_millis(delay)).await;
+            } else if parameters.ddos {
                 sleep(Duration::from_millis(parameters.network_delay)).await;
             } else if parameters.random_ddos
                 && rand::thread_rng().gen_bool((parameters.random_chance as f64) / 100.0)
